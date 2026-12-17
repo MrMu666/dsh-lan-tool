@@ -73,9 +73,28 @@ const OFFICIAL_AUTHORIZE = 'official-authorize';
 const OFFICIAL_TRUSTED = 'official-trusted';
 const OFFICIAL_ADMIT = { official: 'admit' };
 
-function makeHarness({ bindHost = '0.0.0.0', port = 19387, trustedAnswer = OFFICIAL_TRUSTED } = {}) {
+// Cordis exposes every service (and its sub-services) through a fresh "traceable"
+// Proxy per access (getTraceable → createTraceable, no cache); reading a method
+// also yields a fresh shadow-method Proxy. Reproduce that identity semantics in
+// the harness so re-entrancy guards are tested against what DSH actually gives.
+function traceableService(service) {
+  const wrapMethod = (owner, fn) => new Proxy(fn, {
+    apply(target, _thisArg, args) { return Reflect.apply(target, owner, args); },
+  });
+  return new Proxy(service, {
+    get(target, prop, receiver) {
+      const value = Reflect.get(target, prop, receiver);
+      if (prop === 'authentication') return traceableService(value);
+      if (typeof value === 'function') return wrapMethod(target, value);
+      return value;
+    },
+    set(target, prop, value) { return Reflect.set(target, prop, value); },
+  });
+}
+
+function makeHarness({ bindHost = '0.0.0.0', port = 19387, trustedAnswer = OFFICIAL_TRUSTED, freshProxies = false } = {}) {
   const routes = new Map();
-  const calls = { trusted: 0, authenticate: 0, fetchPeers: [] };
+  const calls = { trusted: 0, authenticate: 0, fetchPeers: [], maxTrustedDepth: 0 };
   const browserPeer = { id: 'browser-peer', principal: { kind: 'owner' } };
   // 0.2.3-alpha.1: one admission path —
   //   route auth → webserver/authorize → connection.isTrustedRequest (fence)
@@ -92,6 +111,10 @@ function makeHarness({ bindHost = '0.0.0.0', port = 19387, trustedAnswer = OFFIC
     authentication,
     isTrustedRequest(request) {
       calls.trusted += 1;
+      if (freshProxies) {
+        const depth = (new Error().stack ?? '').split('\n').length;
+        if (depth > calls.maxTrustedDepth) calls.maxTrustedDepth = depth;
+      }
       return typeof trustedAnswer === 'function' ? trustedAnswer(request) : trustedAnswer;
     },
     admit() {
@@ -135,7 +158,7 @@ function makeHarness({ bindHost = '0.0.0.0', port = 19387, trustedAnswer = OFFIC
     webServer,
     webStartup: { port: 19387 },
     get(name) {
-      if (name === 'connection') return connection;
+      if (name === 'connection') return freshProxies ? traceableService(connection) : connection;
       if (name === 'profileContext') {
         return { name: 'desktop', dir: join(HOME, 'profiles', 'desktop'), patchPath: PATCH, home: HOME };
       }
@@ -979,6 +1002,33 @@ const HOSTS = ['127.0.0.1:19387', 'localhost:19387', '[::1]:19387', 'desktop-o6u
   const admission = h.connection.authentication.authenticate(proxiedToken);
   check('N2 a password-holding LAN client is authenticated even on a token URL', admission !== OFFICIAL_ADMIT && admission.peer === h.browserPeer, JSON.stringify(admission));
   h.dispose();
+}
+
+// ── N3. the fence guard survives Cordis's fresh traceable Proxies ──────────
+//
+// ctx.get("connection") returns a NEW Proxy on every access (getTraceable →
+// createTraceable, no cache), and every method read yields a fresh
+// shadow-method Proxy, so `wrap.connection === connection` can never match.
+// The 10s refresh timer therefore nested one wrapper per tick: after ~5h32m
+// (~2000 layers) a request overflowed the call stack, and guarded()'s catch
+// retried the same overflowing chain forever (100% CPU, whole server hung).
+// The guard must key on the __dshLanPatched marker (fenceInstalled) instead.
+{
+  const prevLimit = Error.stackTraceLimit;
+  Error.stackTraceLimit = 500;
+  const h = makeHarness({ bindHost: '0.0.0.0', freshProxies: true });
+  const status = h.routes.get('exact /dsh-lan/status');
+  for (let i = 0; i < 40; i += 1) {
+    await status.handler(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387' }), makeRes());
+  }
+  h.connection.isTrustedRequest(makeReq({ peer: '127.0.0.1', host: '127.0.0.1:19387' }));
+  check(
+    'N3 repeated fence refreshes over fresh Cordis Proxies do not nest wrappers',
+    h.calls.maxTrustedDepth < 60,
+    `stack lines=${h.calls.maxTrustedDepth} after 40 refreshes`,
+  );
+  h.dispose();
+  Error.stackTraceLimit = prevLimit;
 }
 
 // ── O. v1.5.0 LAN proxy: the door, its gate, and the tunnel ────────────────
